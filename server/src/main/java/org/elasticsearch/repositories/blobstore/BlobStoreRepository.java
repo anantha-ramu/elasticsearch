@@ -83,6 +83,7 @@ import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
@@ -529,8 +530,8 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     private final ThrottledTaskRunner staleBlobDeleteRunner;
 
     // QA prototype switches for the snapshot deletion experiments; all default to stock behaviour.
-    private static final boolean QA_RELEASE_ON_GENERIC = Boolean.getBoolean("es.qa.release_on_generic");
-    private static final int QA_DELETION_SHARD_CONCURRENCY = Integer.getInteger("es.qa.deletion_shard_concurrency", 0);
+    private static final boolean QA_RELEASE_ON_GENERIC = Booleans.parseBoolean(System.getProperty("es.qa.release_on_generic"), false);
+    private static final int QA_DELETION_SHARD_CONCURRENCY = Integer.parseInt(System.getProperty("es.qa.deletion_shard_concurrency", "0"));
 
     /** Null unless es.qa.deletion_shard_concurrency is set. One per repository, so concurrent deletions share the limit. */
     private final ThrottledTaskRunner qaPhase1Runner;

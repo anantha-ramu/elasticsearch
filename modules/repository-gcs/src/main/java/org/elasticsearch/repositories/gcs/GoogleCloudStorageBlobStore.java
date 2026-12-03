@@ -41,6 +41,7 @@ import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Streams;
@@ -194,7 +195,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     // QA prototype switch (es.qa.gcs_list_field_mask, default false): ask GCS for only the fields the listing code reads. The client adds
     // nextPageToken and prefixes to the mask itself. BUCKET stays in because the client builds a BlobId from each listed object.
     // Risk: a later change that reads another Blob field from these listings would see null and must widen the mask.
-    private static final boolean QA_LIST_FIELD_MASK = Boolean.getBoolean("es.qa.gcs_list_field_mask");
+    private static final boolean QA_LIST_FIELD_MASK = Booleans.parseBoolean(System.getProperty("es.qa.gcs_list_field_mask"), false);
 
     private static BlobListOption[] qaListOptions(String prefix, boolean withSize) {
         if (QA_LIST_FIELD_MASK == false) {
@@ -221,34 +222,30 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     Map<String, BlobMetadata> listBlobsByPrefix(OperationPurpose purpose, String path, String prefix) throws IOException {
         final String pathPrefix = buildKey(path, prefix);
         final Map<String, BlobMetadata> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, qaListOptions(pathPrefix, true))
-            .iterateAll()
-            .forEach(blob -> {
-                assert blob.getName().startsWith(path);
-                if (blob.isDirectory() == false) {
-                    final String suffixName = blob.getName().substring(path.length());
-                    mapBuilder.put(suffixName, new BlobMetadata(suffixName, blob.getSize()));
-                }
-            });
+        client().meteredList(purpose, bucketName, qaListOptions(pathPrefix, true)).iterateAll().forEach(blob -> {
+            assert blob.getName().startsWith(path);
+            if (blob.isDirectory() == false) {
+                final String suffixName = blob.getName().substring(path.length());
+                mapBuilder.put(suffixName, new BlobMetadata(suffixName, blob.getSize()));
+            }
+        });
         return Map.copyOf(mapBuilder);
     }
 
     Map<String, BlobContainer> listChildren(OperationPurpose purpose, BlobPath path) throws IOException {
         final String pathStr = path.buildAsString();
         final Map<String, BlobContainer> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, qaListOptions(pathStr, false))
-            .iterateAll()
-            .forEach(blob -> {
-                if (blob.isDirectory()) {
-                    assert blob.getName().startsWith(pathStr);
-                    assert blob.getName().endsWith("/");
-                    // Strip path prefix and trailing slash
-                    final String suffixName = blob.getName().substring(pathStr.length(), blob.getName().length() - 1);
-                    if (suffixName.isEmpty() == false) {
-                        mapBuilder.put(suffixName, new GoogleCloudStorageBlobContainer(path.add(suffixName), this));
-                    }
+        client().meteredList(purpose, bucketName, qaListOptions(pathStr, false)).iterateAll().forEach(blob -> {
+            if (blob.isDirectory()) {
+                assert blob.getName().startsWith(pathStr);
+                assert blob.getName().endsWith("/");
+                // Strip path prefix and trailing slash
+                final String suffixName = blob.getName().substring(pathStr.length(), blob.getName().length() - 1);
+                if (suffixName.isEmpty() == false) {
+                    mapBuilder.put(suffixName, new GoogleCloudStorageBlobContainer(path.add(suffixName), this));
                 }
-            });
+            }
+        });
         return Map.copyOf(mapBuilder);
     }
 
