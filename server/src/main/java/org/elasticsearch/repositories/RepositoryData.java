@@ -382,7 +382,7 @@ public final class RepositoryData {
      * @param snapshotIds SnapshotIds to remove
      */
     public Iterator<Tuple<IndexId, Collection<String>>> indexMetaDataToRemoveAfterRemovingSnapshots(Collection<SnapshotId> snapshotIds) {
-        // QA prototype: also allow GENERIC, because with es.qa.deletion_shard_concurrency the last phase 1 task, which calls this, runs there
+        // QA prototype: also allow GENERIC. With es.qa.deletion_shard_concurrency the last phase 1 task, which calls this, runs there.
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SNAPSHOT, ThreadPool.Names.GENERIC);
         final Set<String> allRemainingIdentifiers = indexMetaDataGenerations.lookup.entrySet()
             .stream()
