@@ -532,6 +532,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     // QA prototype switches for the snapshot deletion experiments; all default to stock behaviour.
     private static final boolean QA_RELEASE_ON_GENERIC = Booleans.parseBoolean(System.getProperty("es.qa.release_on_generic"), false);
     private static final int QA_DELETION_SHARD_CONCURRENCY = Integer.parseInt(System.getProperty("es.qa.deletion_shard_concurrency", "0"));
+    // F7(a): skip the shard-folder LIST when the shard has a UUID generation and keeps a snapshot; deletes come from index-<uuid>.
+    private static final boolean QA_SKIP_SHARD_LIST = Booleans.parseBoolean(System.getProperty("es.qa.skip_shard_list"), false);
+    // F5: take the shard count from the shard generations in RepositoryData instead of reading the index metadata blob.
+    private static final boolean QA_SKIP_SHARD_COUNT_READ = Booleans.parseBoolean(System.getProperty("es.qa.skip_shard_count_read"), false);
 
     /** Null unless es.qa.deletion_shard_concurrency is set. One per repository, so concurrent deletions share the limit. */
     private final ThrottledTaskRunner qaPhase1Runner;
@@ -1399,6 +1403,17 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             // Determining the shard count by reading all the relevant index metadata
 
             private void determineShardCount(ActionListener<Void> listener) {
+                if (QA_SKIP_SHARD_COUNT_READ) {
+                    // QA prototype switch (F5): RepositoryData holds one generation per shard of the index, so its length is the
+                    // shard count. Falls back to reading the metadata when RepositoryData has no generations for the index.
+                    final int fromGenerations = originalRepositoryData.shardGenerations().getGens(indexId).size();
+                    if (fromGenerations > 0) {
+                        updateShardCount(fromGenerations);
+                        timing.count("p1.shardCountSkipped", 1);
+                        listener.onResponse(null);
+                        return;
+                    }
+                }
                 try (var listeners = new RefCountingListener(listener)) {
                     for (final var indexMetaGeneration : snapshotIds.stream()
                         .filter(snapshotsWithIndex::contains)
@@ -1472,6 +1487,9 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 private void doRunTimed() throws Exception {
                     final long taskStart = DeletionTiming.now();
                     shardContainer = shardContainer(indexId, shardId);
+                    if (QA_SKIP_SHARD_LIST && useShardGenerations && updateWithoutListing(taskStart)) {
+                        return;
+                    }
                     long t = DeletionTiming.now();
                     final var listed = shardContainer.listBlobs(OperationPurpose.SNAPSHOT_DATA);
                     timing.record("p1.list", t, listed.size());
@@ -1507,6 +1525,75 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         genBlob == null ? 0 : genBlob.length()
                     );
                     timing.record("p1.shardTask", taskStart, 0);
+                }
+
+                /**
+                 * QA prototype switch (F7(a), es.qa.skip_shard_list). Updates the shard without listing its folder. The blobs to
+                 * delete come from the shard's current {@code index-<uuid>} blob instead of from a listing:
+                 * <ul>
+                 *     <li>that {@code index-<uuid>} blob itself, which the new one replaces;</li>
+                 *     <li>the {@code snap-<uuid>.dat} blob of each deleted snapshot that contains this index (deleting a blob that
+                 *     does not exist is harmless, for example when the shard failed in that snapshot);</li>
+                 *     <li>every physical part of each data file that only deleted snapshots refer to. Data files are matched by
+                 *     blob name, the same rule as the stock {@code unusedBlobs}, because incremental snapshots share them.</li>
+                 * </ul>
+                 * Blobs that no {@code index-<uuid>} names leak until a later listing: data of failed or aborted shard snapshots,
+                 * older {@code index-<uuid>} blobs left by a crashed deletion, and temporary blobs. None of these is a wrong delete.
+                 * Returns false, leaving the shard to the stock path, when the shard has no UUID generation, when its
+                 * {@code index-<uuid>} blob is missing, or when no snapshot of the shard survives (the stock path then deletes the
+                 * whole folder).
+                 */
+                private boolean updateWithoutListing(long taskStart) throws IOException {
+                    final var shardGen = originalRepositoryData.shardGenerations().getShardGen(indexId, shardId);
+                    if (shardGen == null
+                        || shardGen.equals(ShardGenerations.NEW_SHARD_GEN)
+                        || shardGen.equals(ShardGenerations.DELETED_SHARD_GEN)) {
+                        return false;
+                    }
+                    final long getStart = DeletionTiming.now();
+                    final BlobStoreIndexShardSnapshots original;
+                    try {
+                        original = INDEX_SHARD_SNAPSHOTS_FORMAT.read(
+                            getProjectRepo(),
+                            shardContainer,
+                            shardGen.getGenerationUUID(),
+                            namedXContentRegistry
+                        );
+                    } catch (NoSuchFileException e) {
+                        return false;
+                    }
+                    timing.record("p1.get", getStart, 0);
+                    final var updated = original.withRetainedSnapshots(survivingSnapshots);
+                    if (updated.snapshots().isEmpty()) {
+                        return false;
+                    }
+                    final var writtenGeneration = ShardGeneration.newGeneration();
+                    final long putStart = DeletionTiming.now();
+                    INDEX_SHARD_SNAPSHOTS_FORMAT.write(updated, shardContainer, writtenGeneration.getGenerationUUID(), compress);
+                    timing.record("p1.put", putStart, 0);
+
+                    final List<String> toDelete = new ArrayList<>();
+                    toDelete.add(INDEX_SHARD_SNAPSHOTS_FORMAT.blobName(shardGen.getGenerationUUID()));
+                    for (final SnapshotId deleted : snapshotIds) {
+                        if (snapshotsWithIndex.contains(deleted)) {
+                            toDelete.add(SNAPSHOT_PREFIX + deleted.getUUID() + METADATA_BLOB_NAME_SUFFIX);
+                        }
+                    }
+                    final Set<String> seen = new HashSet<>();
+                    for (final SnapshotFiles snapshotFiles : original.snapshots()) {
+                        for (final BlobStoreIndexShardSnapshot.FileInfo fileInfo : snapshotFiles.indexFiles()) {
+                            final String name = fileInfo.name();
+                            if (name.startsWith(UPLOADED_DATA_BLOB_PREFIX) && seen.add(name) && updated.findNameFile(name) == null) {
+                                for (int part = 0; part < fileInfo.numberOfParts(); part++) {
+                                    toDelete.add(fileInfo.partName(part));
+                                }
+                            }
+                        }
+                    }
+                    blobsToDelete.addShardDeleteResult(indexId, shardId, writtenGeneration, toDelete);
+                    timing.count("p1.listSkipped", 1);
+                    timing.record("p1.shardTask", taskStart, 0);
+                    return true;
                 }
 
                 /**
