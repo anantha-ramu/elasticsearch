@@ -46,6 +46,7 @@ import org.elasticsearch.core.Streams;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.repositories.RepositoriesMetrics;
+import org.elasticsearch.repositories.blobstore.DeletionTiming;
 import org.elasticsearch.rest.RestStatus;
 
 import java.io.ByteArrayInputStream;
@@ -547,7 +548,12 @@ class GoogleCloudStorageBlobStore implements BlobStore {
      */
     DeleteResult deleteDirectory(OperationPurpose purpose, String pathStr) throws IOException {
         DeleteResult deleteResult = DeleteResult.ZERO;
+        final var timing = DeletionTiming.current();
+        long listStart = DeletionTiming.now();
         MeteredStorage.MeteredBlobPage meteredPage = client().meteredList(purpose, bucketName, BlobListOption.prefix(pathStr));
+        if (timing != null) {
+            timing.record("list", listStart, 0);
+        }
         do {
             final AtomicLong blobsDeleted = new AtomicLong(0L);
             final AtomicLong bytesDeleted = new AtomicLong(0L);
@@ -567,7 +573,11 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                 }
             });
             deleteResult = deleteResult.add(blobsDeleted.get(), bytesDeleted.get());
+            listStart = DeletionTiming.now();
             meteredPage = meteredPage.getNextPage();
+            if (timing != null && meteredPage != null) {
+                timing.record("list", listStart, 0);
+            }
         } while (meteredPage != null);
         return deleteResult;
     }
@@ -778,8 +788,14 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
             // The whole batch request uses GCS client's retry logic, but individual item failures are not retried.
             // Collect all retryable failures or terminate on non-retryable error.
+            final var timing = DeletionTiming.current();
+            final long batchStart = DeletionTiming.now();
+            final int batchSize = batchResults.size();
             try {
                 batch.submit();
+                if (timing != null) {
+                    timing.record("batch", batchStart, batchSize);
+                }
             } catch (Exception e) {
                 throw new IOException("Failed to execute batch", e);
             }
@@ -790,6 +806,9 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                 } catch (StorageException e) {
                     final var errCode = e.getCode();
                     batchFailures.add(new DeleteFailure(deleteResult.blobId, e.getCode()));
+                    if (timing != null) {
+                        timing.count("batchItemFailures", 1);
+                    }
                     if (nonRetryableException == null && isRetryErrCode(errCode) == false) {
                         nonRetryableException = e;
                     }
@@ -807,8 +826,12 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             // It should provide enough back-off before trying next batch.
             if (batchFailures.isEmpty() == false) {
                 final var retryBlobId = batchFailures.getLast().blobId;
+                final long retryStart = DeletionTiming.now();
                 try {
                     client().delete(purpose, retryBlobId);
+                    if (timing != null) {
+                        timing.record("retry", retryStart, 1);
+                    }
                     // remaining items go into the next batch
                     batchFailures.removeLast();
                 } catch (StorageException e) {

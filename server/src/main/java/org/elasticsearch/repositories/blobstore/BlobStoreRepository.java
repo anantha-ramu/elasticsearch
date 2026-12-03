@@ -1060,20 +1060,36 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         if (isReadOnly()) {
             listener.onFailure(new RepositoryException(metadata.name(), "repository is readonly"));
         } else {
-            threadPool.executor(ThreadPool.Names.SNAPSHOT).execute(ActionRunnable.supply(listener, () -> {
-                final var originalRootBlobs = blobContainer().listBlobs(OperationPurpose.SNAPSHOT_METADATA);
+            final var timing = new DeletionTiming(threadPool, snapshotIds);
+            threadPool.executor(ThreadPool.Names.SNAPSHOT).execute(ActionRunnable.supply(listener.delegateResponse((l, e) -> {
+                timing.abort();
+                l.onFailure(e);
+            }), () -> {
+                timing.mark("phase0Start");
+                try (var ignored = timing.enter("p0")) {
+                    long t = DeletionTiming.now();
+                    final var originalRootBlobs = blobContainer().listBlobs(OperationPurpose.SNAPSHOT_METADATA);
+                    timing.record("p0.rootList", t, originalRootBlobs.size());
 
-                // One final best-effort check for other clusters concurrently writing to the repository:
-                final var originalRepositoryData = safeRepositoryData(repositoryDataGeneration, originalRootBlobs);
+                    // One final best-effort check for other clusters concurrently writing to the repository:
+                    t = DeletionTiming.now();
+                    final var originalRepositoryData = safeRepositoryData(repositoryDataGeneration, originalRootBlobs);
+                    timing.record("p0.repoData", t, originalRepositoryData.getIndices().size());
 
-                return new SnapshotsDeletion(
-                    snapshotIds,
-                    repositoryDataGeneration,
-                    SnapshotsServiceUtils.minCompatibleVersion(minimumNodeVersion, originalRepositoryData, snapshotIds),
-                    originalRootBlobs,
-                    blobStore().blobContainer(indicesPath()).children(OperationPurpose.SNAPSHOT_DATA),
-                    originalRepositoryData
-                );
+                    t = DeletionTiming.now();
+                    final var indexContainers = blobStore().blobContainer(indicesPath()).children(OperationPurpose.SNAPSHOT_DATA);
+                    timing.record("p0.indicesChildren", t, indexContainers.size());
+                    timing.mark("phase0End");
+                    return new SnapshotsDeletion(
+                        snapshotIds,
+                        repositoryDataGeneration,
+                        SnapshotsServiceUtils.minCompatibleVersion(minimumNodeVersion, originalRepositoryData, snapshotIds),
+                        originalRootBlobs,
+                        indexContainers,
+                        originalRepositoryData,
+                        timing
+                    );
+                }
             }));
         }
     }
@@ -1164,14 +1180,18 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
          */
         private final BlobsToDelete blobsToDelete = new BlobsToDelete();
 
+        private final DeletionTiming timing;
+
         SnapshotsDeletion(
             Collection<SnapshotId> snapshotIds,
             long originalRepositoryDataGeneration,
             IndexVersion repositoryFormatIndexVersion,
             Map<String, BlobMetadata> originalRootBlobs,
             Map<String, BlobContainer> originalIndexContainers,
-            RepositoryData originalRepositoryData
+            RepositoryData originalRepositoryData,
+            DeletionTiming timing
         ) {
+            this.timing = timing;
             this.snapshotIds = snapshotIds;
             this.originalRepositoryDataGeneration = originalRepositoryDataGeneration;
             this.repositoryFormatIndexVersion = repositoryFormatIndexVersion;
@@ -1187,6 +1207,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         void runDelete(ActionListener<RepositoryData> repositoryDataUpdateListener, Runnable onCompletion) {
             final var releasingListener = repositoryDataUpdateListener.delegateResponse((l, e) -> {
                 try {
+                    timing.abort();
                     blobsToDelete.close();
                 } finally {
                     l.onFailure(e);
@@ -1196,6 +1217,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 try {
                     blobsToDelete.close();
                 } finally {
+                    timing.summarize();
                     onCompletion.run();
                 }
             };
@@ -1233,7 +1255,9 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     snapshotExecutor,
                     threadPool.getThreadContext(),
                     (l, newRepositoryData) -> {
+                        timing.mark("forkedAfterIndexN");
                         l.onResponse(newRepositoryData);
+                        timing.mark("released");
                         // Once we have updated the repository, run the unreferenced blobs cleanup in parallel to shard-level snapshot
                         // deletion
                         try (var refs = new RefCountingRunnable(onCompletion)) {
@@ -1306,7 +1330,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
         private void writeUpdatedShardMetadataAndComputeDeletes(ActionListener<Void> listener) {
             // noinspection resource -- closed safely at the end of the iteration
-            final var listeners = new RefCountingListener(ActionListener.runBefore(listener, this::recordUnreferencedIndicesMetadata));
+            final var listeners = new RefCountingListener(ActionListener.runBefore(listener, () -> {
+                recordUnreferencedIndicesMetadata();
+                timing.mark("phase1End");
+            }));
+            timing.mark("phase1Start");
 
             // Each per-index process takes some nonzero amount of working memory to hold the relevant snapshot IDs and metadata generations
             // etc. which we can keep under tighter limits and release sooner if we limit the number of concurrently processing indices.
@@ -1364,10 +1392,12 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             }
 
             private void getOneShardCount(String indexMetaGeneration) {
-                try {
+                final long t = DeletionTiming.now();
+                try (var ignored = timing.enter("p1")) {
                     updateShardCount(
                         INDEX_SHARD_COUNT_FORMAT.read(getProjectRepo(), indexContainer, indexMetaGeneration, namedXContentRegistry).count()
                     );
+                    timing.record("p1.shardCount", t, 0);
                 } catch (Exception ex) {
                     logger.warn(() -> format("[%s] [%s] failed to read shard count for index", indexMetaGeneration, indexId.getName()), ex);
                     // Definitely indicates something fairly badly wrong with the repo, but not immediately fatal here: we might get the
@@ -1412,8 +1442,23 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
                 @Override
                 protected void doRun() throws Exception {
+                    try (var ignored = timing.enter("p1")) {
+                        doRunTimed();
+                    }
+                }
+
+                private void doRunTimed() throws Exception {
+                    final long taskStart = DeletionTiming.now();
                     shardContainer = shardContainer(indexId, shardId);
-                    originalShardBlobs = shardContainer.listBlobs(OperationPurpose.SNAPSHOT_DATA).keySet();
+                    long t = DeletionTiming.now();
+                    final var listed = shardContainer.listBlobs(OperationPurpose.SNAPSHOT_DATA);
+                    timing.record("p1.list", t, listed.size());
+                    originalShardBlobs = listed.keySet();
+                    final var shardGen = originalRepositoryData.shardGenerations().getShardGen(indexId, shardId);
+                    final var genBlob = shardGen == null
+                        ? null
+                        : listed.get(INDEX_SHARD_SNAPSHOTS_FORMAT.blobName(shardGen.getGenerationUUID()));
+                    t = DeletionTiming.now();
                     final BlobStoreIndexShardSnapshots blobStoreIndexShardSnapshots;
                     final long newGen;
                     if (useShardGenerations) {
@@ -1433,7 +1478,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         newGen = tuple.v2() + 1;
                         blobStoreIndexShardSnapshots = tuple.v1();
                     }
-                    deleteFromShardSnapshotMeta(blobStoreIndexShardSnapshots.withRetainedSnapshots(survivingSnapshots), newGen);
+                    timing.record("p1.get", t, genBlob == null ? 0 : genBlob.length());
+                    deleteFromShardSnapshotMeta(
+                        blobStoreIndexShardSnapshots.withRetainedSnapshots(survivingSnapshots),
+                        newGen,
+                        genBlob == null ? 0 : genBlob.length()
+                    );
+                    timing.record("p1.shardTask", taskStart, 0);
                 }
 
                 /**
@@ -1442,7 +1493,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                  * @param indexGeneration generation to write the new shard level level metadata to. If negative a uuid id shard generation
                  *                        should be used
                  */
-                private void deleteFromShardSnapshotMeta(BlobStoreIndexShardSnapshots updatedSnapshots, long indexGeneration) {
+                private void deleteFromShardSnapshotMeta(
+                    BlobStoreIndexShardSnapshots updatedSnapshots,
+                    long indexGeneration,
+                    long oldBlobSize
+                ) {
                     ShardGeneration writtenGeneration = null;
                     try {
                         if (updatedSnapshots.snapshots().isEmpty()) {
@@ -1450,12 +1505,15 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         } else {
                             if (indexGeneration < 0L) {
                                 writtenGeneration = ShardGeneration.newGeneration();
+                                final long putStart = DeletionTiming.now();
                                 INDEX_SHARD_SNAPSHOTS_FORMAT.write(
                                     updatedSnapshots,
                                     shardContainer,
                                     writtenGeneration.getGenerationUUID(),
                                     compress
                                 );
+                                // the new blob is about as big as the one that was read
+                                timing.record("p1.put", putStart, oldBlobSize);
                             } else {
                                 writtenGeneration = new ShardGeneration(indexGeneration);
                                 writeShardIndexBlobAtomic(shardContainer, indexGeneration, updatedSnapshots, Collections.emptyMap());
@@ -1525,21 +1583,32 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         // Updating the root RepositoryData blob
 
         private void updateRepositoryData(RepositoryData newRepositoryData, ActionListener<RepositoryData> listener) {
-            writeIndexGen(newRepositoryData, originalRepositoryDataGeneration, repositoryFormatIndexVersion, Function.identity(), listener);
+            timing.mark("phase2Start");
+            writeIndexGen(
+                newRepositoryData,
+                originalRepositoryDataGeneration,
+                repositoryFormatIndexVersion,
+                Function.identity(),
+                ActionListener.runBefore(listener, () -> timing.mark("indexNWritten"))
+            );
         }
 
         // ---------------------------------------------------------------------------------------------------------------------------------
         // Cleaning up dangling blobs
 
-        private void cleanupUnlinkedShardLevelBlobs(ActionListener<Void> listener) {
+        private void cleanupUnlinkedShardLevelBlobs(ActionListener<Void> listenerIn) {
+            final ActionListener<Void> listener = ActionListener.runBefore(listenerIn, () -> timing.mark("phase3bEnd"));
+            timing.mark("phase3bStart");
             final Iterator<String> blobPathsToDelete = blobsToDelete.getBlobPaths();
             if (blobPathsToDelete.hasNext() == false) {
                 listener.onResponse(null);
                 return;
             }
             snapshotExecutor.execute(ActionRunnable.wrap(listener, l -> {
-                try {
+                try (var ignored = timing.enter("3b")) {
+                    final long t = DeletionTiming.now();
                     deleteFromContainer(OperationPurpose.SNAPSHOT_DATA, blobContainer(), blobPathsToDelete);
+                    timing.record("3b.all", t, 0);
                     l.onResponse(null);
                 } catch (Exception e) {
                     logger.warn(() -> format("%s Failed to delete some blobs during snapshot delete", snapshotIds), e);
@@ -1563,14 +1632,16 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
          * snapshots. This method is only to be called directly after a new {@link RepositoryData} was written to the repository.
          *
          * @param newRepositoryData       new repository data that was just written
-         * @param listener                listener to invoke when the deletion is complete
+         * @param listenerIn              listener to invoke when the deletion is complete
          */
-        private void cleanupUnlinkedRootAndIndicesBlobs(RepositoryData newRepositoryData, ActionListener<Void> listener) {
+        private void cleanupUnlinkedRootAndIndicesBlobs(RepositoryData newRepositoryData, ActionListener<Void> listenerIn) {
+            final ActionListener<Void> listener = ActionListener.runBefore(listenerIn, () -> timing.mark("phase3aEnd"));
+            timing.mark("phase3aStart");
             try (var listeners = new RefCountingListener(listener)) {
                 final List<String> staleRootBlobs = staleRootBlobs(newRepositoryData, originalRootBlobs.keySet());
                 if (staleRootBlobs.isEmpty() == false) {
                     staleBlobDeleteRunner.enqueueTask(listeners.acquire(ref -> {
-                        try (ref) {
+                        try (ref; var ignored = timing.enter("3a")) {
                             logStaleRootLevelBlobs(newRepositoryData.getGenId() - 1, snapshotIds, staleRootBlobs);
                             deleteFromContainer(OperationPurpose.SNAPSHOT_METADATA, blobContainer(), staleRootBlobs.iterator());
                             for (final var staleRootBlob : staleRootBlobs) {
@@ -1601,9 +1672,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         continue;
                     }
                     staleBlobDeleteRunner.enqueueTask(listeners.acquire(ref -> {
-                        try (ref) {
+                        try (ref; var ignored = timing.enter("3a")) {
                             logger.debug("[{}] Found stale index [{}]. Cleaning it up", metadata.name(), indexId);
+                            final long t = DeletionTiming.now();
                             final var deleteResult = indexEntry.getValue().delete(OperationPurpose.SNAPSHOT_DATA);
+                            timing.record("3a.dir", t, deleteResult.blobsDeleted());
                             blobsDeleted.addAndGet(deleteResult.blobsDeleted());
                             bytesDeleted.addAndGet(deleteResult.bytesDeleted());
                             logger.debug("[{}] Cleaned up stale index [{}]", metadata.name(), indexId);
