@@ -150,8 +150,13 @@ public final class DeletionTiming {
             active = tpe.getActiveCount();
             queue = tpe.getQueue().size();
         }
+        // p1 counts in-flight phase 1 tasks on whichever pool runs them (snapshot, or GENERIC with es.qa.deletion_shard_concurrency)
+        int genericActive = -1;
+        if (threadPool.executor(ThreadPool.Names.GENERIC) instanceof ThreadPoolExecutor g) {
+            genericActive = g.getActiveCount();
+        }
         logger.info(
-            "id={} threads t_ms={} p0={} p1={} 3a={} 3b={} pool_active={} pool_queue={}",
+            "id={} threads t_ms={} p0={} p1={} 3a={} 3b={} pool_active={} pool_queue={} generic_active={}",
             id,
             elapsedMillis(),
             busy.get("p0").get(),
@@ -159,7 +164,8 @@ public final class DeletionTiming {
             busy.get("3a").get(),
             busy.get("3b").get(),
             active,
-            queue
+            queue,
+            genericActive
         );
     }
 

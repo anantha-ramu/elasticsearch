@@ -528,6 +528,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
     private final ThrottledTaskRunner staleBlobDeleteRunner;
 
+    // QA prototype switches for the snapshot deletion experiments; all default to stock behaviour.
+    private static final boolean QA_RELEASE_ON_GENERIC = Boolean.getBoolean("es.qa.release_on_generic");
+    private static final int QA_DELETION_SHARD_CONCURRENCY = Integer.getInteger("es.qa.deletion_shard_concurrency", 0);
+
+    /** Null unless es.qa.deletion_shard_concurrency is set. One per repository, so concurrent deletions share the limit. */
+    private final ThrottledTaskRunner qaPhase1Runner;
+
     /**
      * Constructs new BlobStoreRepository
      * @param metadata   The metadata for this repository including name and settings
@@ -576,6 +583,9 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             threadPool.info(ThreadPool.Names.SNAPSHOT).getMax(),
             threadPool.executor(ThreadPool.Names.SNAPSHOT)
         );
+        qaPhase1Runner = QA_DELETION_SHARD_CONCURRENCY > 0
+            ? new ThrottledTaskRunner("qaDeletionPhase1", QA_DELETION_SHARD_CONCURRENCY, threadPool.generic())
+            : null;
         this.blobStoreSnapshotMetrics = new BlobStoreSnapshotMetrics(projectId, metadata, snapshotMetrics);
         ClusterSettings clusterSettings = clusterService.getClusterSettings();
         clusterSettings.initializeAndWatch(MAX_HEAP_SIZE_FOR_SNAPSHOT_DELETION_SETTING, maxHeapSizeForSnapshotDeletion -> {
@@ -1182,6 +1192,12 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
         private final DeletionTiming timing;
 
+        /**
+         * QA prototype switch (es.qa.deletion_shard_concurrency): where phase 1 runs its leaf tasks (the index metadata read and the
+         * per-shard work). Stock: the snapshot pool. With the switch set: the repository's throttled runner on the GENERIC pool.
+         */
+        private final Executor phase1Executor = qaPhase1Runner == null ? snapshotExecutor : qaPhase1Runner.asExecutor();
+
         SnapshotsDeletion(
             Collection<SnapshotId> snapshotIds,
             long originalRepositoryDataGeneration,
@@ -1252,7 +1268,9 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
                 .<RepositoryData>andThen(
                     // writeIndexGen finishes on master-service thread so must fork here.
-                    snapshotExecutor,
+                    // QA prototype switch (es.qa.release_on_generic): fork onto GENERIC so that reporting success does not wait for a
+                    // free snapshot thread. The cleanup started below forks onto the snapshot pool by itself.
+                    QA_RELEASE_ON_GENERIC ? threadPool.generic() : snapshotExecutor,
                     threadPool.getThreadContext(),
                     (l, newRepositoryData) -> {
                         timing.mark("forkedAfterIndexN");
@@ -1346,7 +1364,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     ActionListener.releaseAfter(listeners.acquire(), ref),
                     l -> new IndexSnapshotsDeletion(indexId).run(l)
                 ),
-                threadPool.info(ThreadPool.Names.SNAPSHOT).getMax(),
+                // QA prototype switch: with a shard throttle set, the index-level limit must not be the bottleneck
+                QA_DELETION_SHARD_CONCURRENCY > 0
+                    ? Math.max(QA_DELETION_SHARD_CONCURRENCY, threadPool.info(ThreadPool.Names.SNAPSHOT).getMax())
+                    : threadPool.info(ThreadPool.Names.SNAPSHOT).getMax(),
                 listeners::close
             );
         }
@@ -1386,7 +1407,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         // index UUID; the shard count is going to be the same for all metadata with the same index UUID, so it is
                         // unnecessary to read multiple metadata blobs corresponding to the same index UUID.
                         // TODO Skip this unnecessary work? Maybe track the shard count in RepositoryData?
-                        snapshotExecutor.execute(ActionRunnable.run(listeners.acquire(), () -> getOneShardCount(indexMetaGeneration)));
+                        phase1Executor.execute(ActionRunnable.run(listeners.acquire(), () -> getOneShardCount(indexMetaGeneration)));
                     }
                 }
             }
@@ -1416,7 +1437,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     .collect(Collectors.toSet());
                 try (var listeners = new RefCountingListener(listener)) {
                     for (int shardId = 0; shardId < shardCount; shardId++) {
-                        snapshotExecutor.execute(new ShardSnapshotsDeletion(shardId, survivingSnapshots, listeners.acquire()));
+                        phase1Executor.execute(new ShardSnapshotsDeletion(shardId, survivingSnapshots, listeners.acquire()));
                     }
                 }
             }

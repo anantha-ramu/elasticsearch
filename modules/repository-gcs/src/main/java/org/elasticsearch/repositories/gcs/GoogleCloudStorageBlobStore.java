@@ -15,6 +15,7 @@ import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.Storage.BlobField;
 import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.StorageBatchResult;
 import com.google.cloud.storage.StorageException;
@@ -190,6 +191,23 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         return listBlobsByPrefix(purpose, path, "");
     }
 
+    // QA prototype switch (es.qa.gcs_list_field_mask, default false): ask GCS for only the fields the listing code reads. The client adds
+    // nextPageToken and prefixes to the mask itself. BUCKET stays in because the client builds a BlobId from each listed object.
+    // Risk: a later change that reads another Blob field from these listings would see null and must widen the mask.
+    private static final boolean QA_LIST_FIELD_MASK = Boolean.getBoolean("es.qa.gcs_list_field_mask");
+
+    private static BlobListOption[] qaListOptions(String prefix, boolean withSize) {
+        if (QA_LIST_FIELD_MASK == false) {
+            return new BlobListOption[] { BlobListOption.currentDirectory(), BlobListOption.prefix(prefix) };
+        }
+        return new BlobListOption[] {
+            BlobListOption.currentDirectory(),
+            BlobListOption.prefix(prefix),
+            withSize
+                ? BlobListOption.fields(BlobField.BUCKET, BlobField.NAME, BlobField.SIZE)
+                : BlobListOption.fields(BlobField.BUCKET, BlobField.NAME) };
+    }
+
     /**
      * List all blobs in the specific bucket with names prefixed
      *
@@ -203,7 +221,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     Map<String, BlobMetadata> listBlobsByPrefix(OperationPurpose purpose, String path, String prefix) throws IOException {
         final String pathPrefix = buildKey(path, prefix);
         final Map<String, BlobMetadata> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathPrefix))
+        client().meteredList(purpose, bucketName, qaListOptions(pathPrefix, true))
             .iterateAll()
             .forEach(blob -> {
                 assert blob.getName().startsWith(path);
@@ -218,7 +236,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     Map<String, BlobContainer> listChildren(OperationPurpose purpose, BlobPath path) throws IOException {
         final String pathStr = path.buildAsString();
         final Map<String, BlobContainer> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathStr))
+        client().meteredList(purpose, bucketName, qaListOptions(pathStr, false))
             .iterateAll()
             .forEach(blob -> {
                 if (blob.isDirectory()) {
