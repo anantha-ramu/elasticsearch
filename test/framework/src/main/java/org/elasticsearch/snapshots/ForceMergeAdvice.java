@@ -68,7 +68,11 @@ final class ForceMergeAdvice {
             return new Advice(Verdict.NOT_APPLICABLE, List.of("index was not inspected (over the inspection cap?)"));
         }
         if (live.exists() == false) {
-            return new Advice(Verdict.NOT_APPLICABLE, List.of("index is gone from the cluster: only snapshots held this data"));
+            final String surviving = ClusterInfoFormatter.survivingCopies(info, summary.indexName());
+            return new Advice(
+                Verdict.NOT_APPLICABLE,
+                List.of("index is gone from the cluster" + (surviving.isEmpty() ? ": only snapshots held this data" : surviving))
+            );
         }
         if (info.mounts().stream().anyMatch(m -> m.liveIndex().equals(summary.indexName()))) {
             return new Advice(Verdict.NOT_APPLICABLE, List.of("index is a searchable-snapshot mount: it reads the corrupt blob directly"));
@@ -143,7 +147,8 @@ final class ForceMergeAdvice {
                 lines.add(
                     "the primary has already dropped "
                         + primaryAlreadyClean
-                        + ", so new snapshots are clean now, but a replica that still holds it would snapshot the bad blob again if promoted;"
+                        + ", so new snapshots are clean now, but a replica that still holds it would snapshot the bad blob again"
+                        + " if promoted;"
                         + " force-merge rewrites it on every copy"
                 );
             }
@@ -180,6 +185,11 @@ final class ForceMergeAdvice {
         if (verdict == Verdict.FORCE_MERGE_WOULD_HELP) {
             addSteps(info, live, summary.indexName(), lines);
         }
+        // After the mount check above: a mount has a UUID of its own. The verdict is kept, because a restored index can hold the same
+        // files as the old one, and the next snapshot would reuse the corrupt blob for them.
+        if (ClusterInfoFormatter.isDifferentIndex(live, summary.snapshotIndexIdentifiers())) {
+            lines.add(0, ClusterInfoFormatter.uuidWarning(live));
+        }
         return new Advice(verdict, lines);
     }
 
@@ -201,11 +211,13 @@ final class ForceMergeAdvice {
         );
         if (live.replicas() != null && live.replicas() == 0) {
             lines.add(
-                "NO REPLICA: a merge that finds the live segment corrupt would fail the only copy of the shard (the recorded footer matching the scan suggests the local file is sound, but that is not proof)"
+                "NO REPLICA: a merge that finds the live segment corrupt would fail the only copy of the shard (the recorded footer"
+                    + " matching the scan suggests the local file is sound, but that is not proof)"
             );
         }
         lines.add(
-            "afterwards: wait for the next SLM snapshot, refresh the metadata copy and rerun; old snapshots stay bad until retention expires them"
+            "afterwards: wait for the next SLM snapshot, refresh the metadata copy and rerun;"
+                + " old snapshots stay bad until retention expires them"
         );
     }
 

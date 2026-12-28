@@ -354,6 +354,12 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
             summary.affectedSnapshots().forEach(s -> all.add(s.name()));
             summary.unaffectedSnapshots().forEach(s -> all.add(s.name()));
             assertThat(all.size(), equalTo(summary.affectedSnapshots().size() + summary.unaffectedSnapshots().size()));
+            // The affected snapshots record which physical index they came from: the live index, since none was recreated here.
+            final String liveUuid = resolveIndex(summary.indexName()).getUUID();
+            assertThat(summary.snapshotIndexIdentifiers(), not(empty()));
+            for (String identifier : summary.snapshotIndexIdentifiers()) {
+                assertThat(identifier, startsWith(liveUuid + "-"));
+            }
         }
     }
 }

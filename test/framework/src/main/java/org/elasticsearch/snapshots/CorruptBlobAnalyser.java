@@ -103,8 +103,26 @@ public class CorruptBlobAnalyser {
         List<SnapshotRef> affectedSnapshots,
         List<SnapshotRef> unaffectedSnapshots,
         /** Newest snapshot containing the index that is unaffected in every shard, or null if none. */
-        SnapshotRef newestUnaffected
-    ) {}
+        SnapshotRef newestUnaffected,
+        /**
+         * The index metadata identifiers ({@link IndexMetaDataGenerations#buildUniqueIdentifier}) recorded for this index in the affected
+         * snapshots. Each starts with the UUID of the physical index the snapshot was taken from. The repository reuses an index's
+         * container when an index of the same name is created again, so this is how a live index is told apart from an older index that
+         * had the same name. Empty if the repository does not record them.
+         */
+        Set<String> snapshotIndexIdentifiers
+    ) {
+        public IndexSummary(
+            String indexName,
+            String indexUuid,
+            Set<Integer> affectedShards,
+            List<SnapshotRef> affectedSnapshots,
+            List<SnapshotRef> unaffectedSnapshots,
+            SnapshotRef newestUnaffected
+        ) {
+            this(indexName, indexUuid, affectedShards, affectedSnapshots, unaffectedSnapshots, newestUnaffected, Set.of());
+        }
+    }
 
     /**
      * @param clusterId    the cluster ID taken from the blob path prefix (the last segment of the prefix)
@@ -295,7 +313,8 @@ public class CorruptBlobAnalyser {
                     unaffectedRefs,
                     // Only SUCCESS snapshots are useful replacements. Note that a snapshot is also "unaffected" if the corrupt list
                     // is merely incomplete, so this is only as good as the input list.
-                    unaffectedRefs.stream().filter(s -> s.state() == SnapshotState.SUCCESS).findFirst().orElse(null)
+                    unaffectedRefs.stream().filter(s -> s.state() == SnapshotState.SUCCESS).findFirst().orElse(null),
+                    snapshotIndexIdentifiers(repositoryData, indexId, affected)
                 )
             );
         }
@@ -316,9 +335,22 @@ public class CorruptBlobAnalyser {
                 indexNames.add(summary.indexName());
                 summary.affectedSnapshots().forEach(snapshot -> affectedSnapshotUuids.add(snapshot.uuid()));
             }
-            clusterInfo = collector.collect(clusterId, location, indexNames, affectedSnapshotUuids);
+            final Set<String> repositorySnapshotUuids = new TreeSet<>();
+            repositoryData.getSnapshotIds().forEach(snapshotId -> repositorySnapshotUuids.add(snapshotId.getUUID()));
+            clusterInfo = collector.collect(clusterId, location, indexNames, affectedSnapshotUuids, repositorySnapshotUuids);
         }
         return new Report(clusterId, location, locationNote, clusterInfo, scanResults, findings, summaries);
+    }
+
+    private static Set<String> snapshotIndexIdentifiers(RepositoryData repositoryData, IndexId indexId, Set<SnapshotId> snapshots) {
+        final Set<String> identifiers = new TreeSet<>();
+        for (SnapshotId snapshotId : snapshots) {
+            final String identifier = repositoryData.indexMetaDataGenerations().snapshotIndexMetadataIdentifier(snapshotId, indexId);
+            if (identifier != null) {
+                identifiers.add(identifier);
+            }
+        }
+        return identifiers;
     }
 
     private static SnapshotRef snapshotRef(RepositoryData repositoryData, SnapshotId snapshotId) {
@@ -486,6 +518,7 @@ public class CorruptBlobAnalyser {
             }
         }
         sb.append("== blobs by classification: ").append(counts).append('\n');
+        final Map<String, Set<String>> identifiersByName = snapshotIndexIdentifiersByName(report);
         for (Finding f : report.findings()) {
             sb.append(f.classification()).append(' ').append(f.path());
             if (f.indexName() != null) {
@@ -497,7 +530,13 @@ public class CorruptBlobAnalyser {
             if (f.snapshots().isEmpty() == false) {
                 sb.append("  snapshots=").append(f.snapshots().stream().map(SnapshotRef::name).toList());
             }
-            final String liveMatch = ClusterInfoFormatter.liveMatch(report.clusterInfo(), f.indexName(), f.shard(), f.physicalName());
+            final String liveMatch = ClusterInfoFormatter.liveMatch(
+                report.clusterInfo(),
+                f.indexName(),
+                f.shard(),
+                f.physicalName(),
+                identifiersByName.getOrDefault(f.indexName(), Set.of())
+            );
             if (liveMatch != null && f.classification() == Classification.REFERENCED) {
                 sb.append("  ").append(liveMatch);
             }
@@ -527,6 +566,14 @@ public class CorruptBlobAnalyser {
             }
         }
         return sb.toString();
+    }
+
+    static Map<String, Set<String>> snapshotIndexIdentifiersByName(Report report) {
+        final Map<String, Set<String>> byName = new HashMap<>();
+        for (IndexSummary s : report.indexSummaries()) {
+            byName.computeIfAbsent(s.indexName(), k -> new TreeSet<>()).addAll(s.snapshotIndexIdentifiers());
+        }
+        return byName;
     }
 
     /** Distinct snapshot names in the affected lists, handy for building the delete list once replacements are verified. */

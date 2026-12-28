@@ -16,9 +16,12 @@ import org.elasticsearch.snapshots.ClusterInfoCollector.NodeInfo;
 import org.elasticsearch.snapshots.ClusterInfoCollector.RepositoryInfo;
 import org.elasticsearch.snapshots.ClusterInfoCollector.ShardCopySegments;
 import org.elasticsearch.snapshots.ClusterInfoCollector.SlmPolicyInfo;
+import org.elasticsearch.snapshots.ClusterInfoCollector.UnaffectedMount;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -54,34 +57,69 @@ final class ClusterInfoFormatter {
         return physicalName != null && GENERATION_SPECIFIC.matcher(physicalName).matches();
     }
 
-    /** What the live cluster says about a corrupt file's segment. */
+    /** What the live cluster says about a corrupt file's segment, without checking that the live index is the one in the snapshots. */
     static String liveMatch(ClusterInfo info, String indexName, int shard, String physicalName) {
+        return liveMatch(info, indexName, shard, physicalName, Set.of());
+    }
+
+    /**
+     * What the live cluster says about a corrupt file's segment.
+     *
+     * <p>The repository reuses an index's container when an index of the same name is created again, and Lucene segment names restart
+     * at {@code _0} in a new index. So a live index with the right name, and even a segment with the right name, may belong to a
+     * different index than the one the corrupt blob came from. Each index metadata identifier recorded in the affected snapshots starts
+     * with the UUID of the index the snapshot was taken from. If the live index's UUID starts none of them, the result carries a warning
+     * that the index was recreated or restored since.
+     *
+     * <p>The segments are still compared after that warning, because a different UUID does not prove the corrupt file is gone. An index
+     * restored from a snapshot of the old index gets a new UUID but the same files. A new snapshot reuses an existing blob for a file
+     * with the same name, size and checksum, so the next snapshot of the restored index would reference the corrupt blob again. If the
+     * index was recreated with new data instead, a segment with the same name is a coincidence. Comparing the index creation date with
+     * the affected snapshots' times tells the two apart.
+     *
+     * <p>Known limits: a mount of an affected snapshot also has a UUID of its own, so mounts are recognised before the UUID check. The
+     * identifiers are per index name, not per corrupt file, so if two incarnations of the same name both have corrupt files, the live
+     * index matches both and no warning is given.
+     *
+     * @param snapshotIndexIdentifiers the index metadata identifiers of this index in the affected snapshots; if empty, the UUID check
+     *                                 is skipped
+     */
+    static String liveMatch(ClusterInfo info, String indexName, int shard, String physicalName, Set<String> snapshotIndexIdentifiers) {
         if (info == null || indexName == null) {
             return null;
         }
         final LiveIndex live = info.liveIndices().get(indexName);
         if (live == null) {
-            return "live: not inspected";
+            return "live: not inspected" + survivingCopies(info, indexName);
         }
         if (live.exists() == false) {
-            return "live: index absent from cluster (only snapshots hold this data)";
+            final String surviving = survivingCopies(info, indexName);
+            return "live: index absent from cluster" + (surviving.isEmpty() ? " (only snapshots hold this data)" : surviving);
         }
+        // A mount has a UUID of its own, so it must be recognised before the UUID check would call it a different index.
+        if (info.mounts().stream().anyMatch(m -> m.liveIndex().equals(indexName))) {
+            return "live: index is a searchable-snapshot mount of an affected snapshot, so it reads the corrupt blob directly";
+        }
+        final String prefix = isDifferentIndex(live, snapshotIndexIdentifiers)
+            ? "live: " + uuidWarning(live) + survivingCopies(info, indexName) + "; "
+            : "live: ";
         final String segment = segmentNameOf(physicalName);
         if (segment == null) {
-            return "live: not a segment file (" + physicalName + ")";
+            return prefix + "not a segment file (" + physicalName + ")";
         }
         if (live.segmentsByShard() == null) {
-            return "live: segments unavailable";
+            return prefix + "segments unavailable";
         }
         final List<ShardCopySegments> copies = live.segmentsByShard().get(shard);
         if (copies == null || copies.isEmpty()) {
-            return "live: no shard copies reported for shard " + shard;
+            return prefix + "no shard copies reported for shard " + shard;
         }
         final long with = copies.stream().filter(c -> c.segmentNames().contains(segment)).count();
         if (with == 0) {
-            return "live: segment " + segment + " absent from all " + copies.size() + " copies (merged away; only snapshots hold it)";
+            return prefix + "segment " + segment + " absent from all " + copies.size() + " copies (merged away; only snapshots hold it)";
         }
-        return "live: segment "
+        return prefix
+            + "segment "
             + segment
             + " present on "
             + with
@@ -90,6 +128,41 @@ final class ClusterInfoFormatter {
             + " copies"
             + (copies.stream().anyMatch(c -> c.primary() && c.segmentNames().contains(segment)) ? " incl. primary" : ", NOT on primary")
             + (isGenerationSpecific(physicalName) ? "; generation-specific file, exact version may differ" : "");
+    }
+
+    /**
+     * @return true if the snapshots record which physical index they came from, and the live index is none of them. Each identifier
+     *         starts with the index UUID followed by a dash. A UUID can itself contain dashes, so the identifier is never split.
+     */
+    static boolean isDifferentIndex(LiveIndex live, Set<String> snapshotIndexIdentifiers) {
+        if (live == null || live.uuid() == null || snapshotIndexIdentifiers == null || snapshotIndexIdentifiers.isEmpty()) {
+            return false;
+        }
+        return snapshotIndexIdentifiers.stream().noneMatch(identifier -> identifier.startsWith(live.uuid() + "-"));
+    }
+
+    /** The warning for a live index whose UUID is not the one recorded in the affected snapshots. */
+    static String uuidWarning(LiveIndex live) {
+        return "WARNING: live uuid "
+            + live.uuid()
+            + " is not the uuid in the affected snapshots, so the index was recreated or restored since (created "
+            + live.creationDate()
+            + "). If it was restored from a snapshot of the old index it can hold the same files, and its next snapshot would reuse the"
+            + " corrupt blob; if it was recreated with new data, a matching segment name is a coincidence";
+    }
+
+    /** @return "; may survive in ..." naming the mounts of clean snapshots of this index, or an empty string if there are none */
+    static String survivingCopies(ClusterInfo info, String indexName) {
+        if (info == null || info.unaffectedMounts() == null) {
+            return "";
+        }
+        final List<String> where = new ArrayList<>();
+        for (UnaffectedMount m : info.unaffectedMounts()) {
+            if (m.forIndex().equals(indexName) && m.inScannedRepository()) {
+                where.add(m.liveIndex() + " <- " + m.repository() + "/" + m.snapshotName());
+            }
+        }
+        return where.isEmpty() ? "" : "; data may survive in mount(s) of a clean snapshot, check them: " + String.join(", ", where);
     }
 
     /** Cluster-wide sections of the report. */
@@ -160,6 +233,27 @@ final class ClusterInfoFormatter {
                     .append(" original=")
                     .append(m.originalIndex())
                     .append(m.partial() ? " (partial/frozen)" : " (fully mounted)")
+                    .append("; ");
+                appendLive(sb, info, m.live());
+                sb.append('\n');
+            }
+        }
+
+        if (info.unaffectedMounts().isEmpty() == false) {
+            sb.append("== searchable-snapshot indices reading a clean snapshot of an affected index (data may survive here)\n");
+            for (UnaffectedMount m : info.unaffectedMounts()) {
+                sb.append("   ")
+                    .append(m.liveIndex())
+                    .append(" <- ")
+                    .append(m.repository())
+                    .append('/')
+                    .append(m.snapshotName())
+                    .append(" snapshot index=")
+                    .append(m.snapshotIndex())
+                    .append(" for affected index=")
+                    .append(m.forIndex())
+                    .append(m.partial() ? " (partial/frozen)" : " (fully mounted)")
+                    .append(m.inScannedRepository() ? "" : " (snapshot is NOT in the scanned repository, its blobs were not checked)")
                     .append("; ");
                 appendLive(sb, info, m.live());
                 sb.append('\n');

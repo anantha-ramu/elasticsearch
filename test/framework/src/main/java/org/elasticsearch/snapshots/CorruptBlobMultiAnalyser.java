@@ -132,6 +132,7 @@ public final class CorruptBlobMultiAnalyser {
                         .append(summary.indexName())
                         .append(" shards=")
                         .append(summary.affectedShards())
+                        .append(ClusterInfoFormatter.survivingCopies(report.clusterInfo(), summary.indexName()))
                         .append('\n');
                 }
             }

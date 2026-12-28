@@ -30,10 +30,12 @@ import java.util.stream.Stream;
  *
  * <p>Layout expected, per scanned cluster (all of it treated as data, never executed):
  * <pre>
- * &lt;dir&gt;/results.jsonl            one JSON object per scanned blob: cluster_id, blob, status, size, computed, footer, account, container
+ * &lt;dir&gt;/results.jsonl            one JSON object per scanned blob: cluster_id, blob, status, size, computed, footer,
+ *                                  account, container
  * &lt;dir&gt;/summary.json             the scan's own account of coverage and counts
  * &lt;dir&gt;/metadata-reports/*.jsonl per-directory outcome of fetching the repository metadata (rclone exit code, problems)
- * &lt;dir&gt;/metadata/&lt;account&gt;/&lt;container&gt;/snapshots/&lt;clusterId&gt;/...   the repository metadata, mirroring the blob paths
+ * &lt;dir&gt;/metadata/&lt;account&gt;/&lt;container&gt;/snapshots/&lt;clusterId&gt;/...
+ *                                  the repository metadata, mirroring the blob paths
  * </pre>
  * Only records with status {@code CRC_MISMATCH} are corrupt blobs. Every other status is counted, and anything other than {@code OK} is
  * surfaced rather than ignored.

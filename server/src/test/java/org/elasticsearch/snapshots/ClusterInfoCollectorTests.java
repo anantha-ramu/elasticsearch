@@ -56,6 +56,9 @@ public class ClusterInfoCollectorTests extends ESTestCase {
 
     private static final String AUTH = "ApiKey s3cr3t-value-that-must-never-leak";
     private static final String MOUNT_SNAPSHOT_UUID = "uuid-of-affected-snapshot";
+    private static final String CLEAN_SNAPSHOT_UUID = "uuid-of-clean-snapshot";
+    /** Every snapshot the scanned repository holds, as far as these tests are concerned. */
+    private static final Set<String> REPOSITORY_SNAPSHOT_UUIDS = Set.of(MOUNT_SNAPSHOT_UUID, CLEAN_SNAPSHOT_UUID);
 
     private HttpServer httpServer;
     /** path (below the proxy base) to response body; anything else is a 404 */
@@ -107,7 +110,8 @@ public class ClusterInfoCollectorTests extends ESTestCase {
         );
         routes.put(
             "/_snapshot",
-            "{\"found-snapshots\":{\"type\":\"azure\",\"settings\":{\"container\":\"c\",\"base_path\":\"snapshots/x\",\"readonly\":\"false\"}}}"
+            "{\"found-snapshots\":{\"type\":\"azure\","
+                + "\"settings\":{\"container\":\"c\",\"base_path\":\"snapshots/x\",\"readonly\":\"false\"}}}"
         );
         routes.put("/_slm/status", "{\"operation_mode\":\"RUNNING\"}");
         routes.put("/_slm/stats", "{\"retention_runs\":5,\"total_snapshots_deleted\":10}");
@@ -155,7 +159,9 @@ public class ClusterInfoCollectorTests extends ESTestCase {
             "/" + index + "/_settings",
             "{\""
                 + index
-                + "\":{\"settings\":{\"index\":{\"creation_date\":\"1700000000000\",\"number_of_shards\":\"2\","
+                + "\":{\"settings\":{\"index\":{\"uuid\":\"uuid-of-"
+                + index
+                + "\",\"creation_date\":\"1700000000000\",\"number_of_shards\":\"2\","
                 + "\"number_of_replicas\":\"1\",\"lifecycle\":{\"name\":\"logs\"}}}}}"
         );
         routes.put(
@@ -184,7 +190,8 @@ public class ClusterInfoCollectorTests extends ESTestCase {
                 "{\"indices\":{\""
                     + index
                     + "\":{\"shards\":{"
-                    + "\"0\":[{\"routing\":{\"primary\":true,\"state\":\"STARTED\"},\"segments\":{\"_0\":{\"num_docs\":1},\"_1\":{\"num_docs\":2}}},"
+                    + "\"0\":[{\"routing\":{\"primary\":true,\"state\":\"STARTED\"},"
+                    + "\"segments\":{\"_0\":{\"num_docs\":1},\"_1\":{\"num_docs\":2}}},"
                     + "{\"routing\":{\"primary\":false,\"state\":\"STARTED\"},\"segments\":{\"_0\":{\"num_docs\":1}}}],"
                     + "\"1\":[{\"routing\":{\"primary\":true,\"state\":\"STARTED\"},\"segments\":{\"_2\":{\"num_docs\":3}}}]}}}}"
             );
@@ -193,7 +200,7 @@ public class ClusterInfoCollectorTests extends ESTestCase {
 
     private ClusterInfo collect(int maxIndices, String... indices) {
         return ClusterInfoCollector.overHttp(AUTH, maxIndices)
-            .collect("cluster-1", location(), List.of(indices), Set.of(MOUNT_SNAPSHOT_UUID));
+            .collect("cluster-1", location(), List.of(indices), Set.of(MOUNT_SNAPSHOT_UUID), REPOSITORY_SNAPSHOT_UUIDS);
     }
 
     private static Finding referenced(String index, int shard, String physicalName) {
@@ -214,7 +221,8 @@ public class ClusterInfoCollectorTests extends ESTestCase {
         serveLiveIndex(".ds-logs-000002", "logs", true);
         routes.put(
             "/_data_stream/logs",
-            "{\"data_streams\":[{\"name\":\"logs\",\"indices\":[{\"index_name\":\".ds-logs-000001\"},{\"index_name\":\".ds-logs-000002\"}]}]}"
+            "{\"data_streams\":[{\"name\":\"logs\","
+                + "\"indices\":[{\"index_name\":\".ds-logs-000001\"},{\"index_name\":\".ds-logs-000002\"}]}]}"
         );
         // Two settled indices (every copy STARTED): in one no copy has _9, in the other only the replica still has _0.
         for (String settled : List.of("idx-settled", "idx-replica-only")) {
@@ -233,7 +241,8 @@ public class ClusterInfoCollectorTests extends ESTestCase {
             "/idx-replica-only/_segments",
             "{\"indices\":{\"idx-replica-only\":{\"shards\":{\"0\":["
                 + "{\"routing\":{\"primary\":true,\"state\":\"STARTED\"},\"segments\":{\"_5\":{\"num_docs\":1},\"_6\":{\"num_docs\":2}}},"
-                + "{\"routing\":{\"primary\":false,\"state\":\"STARTED\"},\"segments\":{\"_0\":{\"num_docs\":1},\"_1\":{\"num_docs\":2}}}]}}}}"
+                + "{\"routing\":{\"primary\":false,\"state\":\"STARTED\"},"
+                + "\"segments\":{\"_0\":{\"num_docs\":1},\"_1\":{\"num_docs\":2}}}]}}}}"
         );
         final ClusterInfo info = collect(100, "idx-live", ".ds-logs-000001", ".ds-logs-000002", "idx-settled", "idx-replica-only");
         final List<Finding> findings = List.of(
@@ -473,6 +482,146 @@ public class ClusterInfoCollectorTests extends ESTestCase {
         assertThat(info.liveIndices().get("idx-live"), notNullValue());
     }
 
+    public void testLiveIndexWithTheSameNameButAnotherUuidIsADifferentIndex() {
+        serveLiveIndex("idx-live", null, true);
+        serveLiveIndex("restored-idx-a", null, false);
+        // restored-idx-a is also named as an affected index here, to check how a mount that kept an affected name is reported.
+        final ClusterInfo info = collect(100, "idx-live", "restored-idx-a");
+        assertThat(info.liveIndices().get("idx-live").uuid(), equalTo("uuid-of-idx-live"));
+
+        // The live UUID contains dashes, so each identifier must be matched by prefix and never split on dashes.
+        final Set<String> sameIndex = Set.of("uuid-of-idx-live-history-1-2-3");
+        final Set<String> otherIndex = Set.of("uuid-of-idx-live2-history-1-2-3", "other-uuid-history-1-2-3");
+        assertThat(ClusterInfoFormatter.liveMatch(info, "idx-live", 0, "_0.cfs", sameIndex), containsString("present on 2/2 copies"));
+        assertThat(ClusterInfoFormatter.liveMatch(info, "idx-live", 0, "_0.cfs", Set.of()), containsString("present on 2/2 copies"));
+        // A different UUID is a warning, not an all-clear: an index restored from a snapshot of the old one has the same files.
+        final String different = ClusterInfoFormatter.liveMatch(info, "idx-live", 0, "_0.cfs", otherIndex);
+        assertThat(different, containsString("WARNING: live uuid uuid-of-idx-live is not the uuid in the affected snapshots"));
+        assertThat(different, containsString("recreated or restored since (created 1700000000000)"));
+        assertThat(different, containsString("segment _0 present on 2/2 copies"));
+        // A mount of an affected snapshot has a UUID of its own, but it reads the corrupt blob, so it must never be a "different index".
+        assertThat(
+            ClusterInfoFormatter.liveMatch(info, "restored-idx-a", 0, "_0.cfs", otherIndex),
+            containsString("searchable-snapshot mount of an affected snapshot")
+        );
+
+        // The merge advice keeps its verdict and leads with the warning.
+        final Report report = new Report(
+            "cluster-1",
+            null,
+            null,
+            info,
+            Map.of(),
+            List.of(referenced("idx-live", 0, "_1.cfs")),
+            List.of(new IndexSummary("idx-live", "uuid", Set.of(0), List.of(), List.of(), null, otherIndex))
+        );
+        final var advice = ForceMergeAdvice.adviseFor(report, report.indexSummaries().get(0));
+        assertThat(advice.verdict(), equalTo(ForceMergeAdvice.Verdict.FORCE_MERGE_WOULD_HELP));
+        assertThat(advice.lines().get(0), containsString("WARNING: live uuid uuid-of-idx-live"));
+        assertThat(CorruptBlobAnalyser.format(report), containsString("WARNING: live uuid uuid-of-idx-live"));
+        final Report sameIndexReport = new Report(
+            "cluster-1",
+            null,
+            null,
+            info,
+            Map.of(),
+            List.of(referenced("idx-live", 0, "_1.cfs")),
+            List.of(new IndexSummary("idx-live", "uuid", Set.of(0), List.of(), List.of(), null, sameIndex))
+        );
+        assertThat(CorruptBlobAnalyser.format(sameIndexReport), not(containsString("WARNING: live uuid")));
+    }
+
+    public void testAffectedIndexForMatchesNamesAndForceMergeClones() {
+        final Set<String> affected = Set.of("idx", "b", "a-b");
+        assertThat(ClusterInfoCollector.affectedIndexFor("idx", affected), equalTo("idx"));
+        assertThat(ClusterInfoCollector.affectedIndexFor("fm-clone-x-idx", affected), equalTo("idx"));
+        // ILM's random part is up to four characters and may itself contain a dash.
+        assertThat(ClusterInfoCollector.affectedIndexFor("fm-clone-a-bc-idx", affected), equalTo("idx"));
+        assertThat(ClusterInfoCollector.affectedIndexFor("fm-clone-abcde-idx", affected), nullValue());
+        assertThat(ClusterInfoCollector.affectedIndexFor("fm-clone--idx", affected), nullValue());
+        // When two affected names fit, the longer one wins.
+        assertThat(ClusterInfoCollector.affectedIndexFor("fm-clone-xy-a-b", affected), equalTo("a-b"));
+        assertThat(ClusterInfoCollector.affectedIndexFor("other-idx", affected), nullValue());
+        assertThat(ClusterInfoCollector.affectedIndexFor(null, affected), nullValue());
+    }
+
+    public void testMountsOfCleanSnapshotsAreReportedAsPlacesWhereDataMaySurvive() {
+        // Besides the mount of the affected snapshot: a force-merge clone of idx-gone mounted from a clean snapshot in the scanned
+        // repository, a mount of idx-gone from a repository that was not scanned, and a name that only looks like a clone of idx-gone.
+        routes.put(
+            "/_settings",
+            "{\"restored-idx-a\":{\"settings\":{\"index\":{\"store\":{\"type\":\"snapshot\",\"snapshot\":{"
+                + "\"repository_name\":\"found-snapshots\",\"snapshot_name\":\"snap-1\",\"snapshot_uuid\":\""
+                + MOUNT_SNAPSHOT_UUID
+                + "\",\"index_name\":\"idx-a\",\"partial\":\"false\"}}}}},"
+                + "\"partial-idx-gone\":{\"settings\":{\"index\":{\"store\":{\"type\":\"snapshot\",\"snapshot\":{"
+                + "\"repository_name\":\"found-snapshots\",\"snapshot_name\":\"clean-snap\",\"snapshot_uuid\":\""
+                + CLEAN_SNAPSHOT_UUID
+                + "\",\"index_name\":\"fm-clone-a-b-idx-gone\",\"partial\":\"true\"}}}}},"
+                + "\"restored-idx-gone\":{\"settings\":{\"index\":{\"store\":{\"type\":\"snapshot\",\"snapshot\":{"
+                + "\"repository_name\":\"other-repo\",\"snapshot_name\":\"elsewhere\",\"snapshot_uuid\":\"not-in-scanned-repository\","
+                + "\"index_name\":\"idx-gone\",\"partial\":\"false\"}}}}},"
+                + "\"not-a-clone\":{\"settings\":{\"index\":{\"store\":{\"type\":\"snapshot\",\"snapshot\":{"
+                + "\"repository_name\":\"found-snapshots\",\"snapshot_name\":\"clean-snap\",\"snapshot_uuid\":\""
+                + CLEAN_SNAPSHOT_UUID
+                + "\",\"index_name\":\"fm-clone-abcde-idx-gone\"}}}}},"
+                + "\"plain-index\":{\"settings\":{\"index\":{\"store\":{\"type\":\"hybridfs\"}}}}}"
+        );
+        routes.put("/_resolve/index/idx-gone", "{\"indices\":[],\"aliases\":[],\"data_streams\":[]}");
+        serveLiveIndex("restored-idx-a", null, false);
+        serveLiveIndex("partial-idx-gone", null, false);
+        serveLiveIndex("restored-idx-gone", null, false);
+        final ClusterInfo info = collect(100, "idx-gone");
+        assertThat(info.errors(), empty());
+
+        assertThat(info.mounts(), hasSize(1));
+        assertThat(info.unaffectedMounts(), hasSize(2));
+        final var clone = info.unaffectedMounts().get(0);
+        assertThat(clone.liveIndex(), equalTo("partial-idx-gone"));
+        assertThat(clone.forIndex(), equalTo("idx-gone"));
+        assertThat(clone.snapshotIndex(), equalTo("fm-clone-a-b-idx-gone"));
+        assertThat(clone.partial(), equalTo(true));
+        assertThat(clone.inScannedRepository(), equalTo(true));
+        assertThat(clone.live().exists(), equalTo(true));
+        final var elsewhere = info.unaffectedMounts().get(1);
+        assertThat(elsewhere.liveIndex(), equalTo("restored-idx-gone"));
+        assertThat(elsewhere.inScannedRepository(), equalTo(false));
+
+        // Only the mount whose snapshot was scanned counts as a place where the data may survive.
+        final String match = ClusterInfoFormatter.liveMatch(info, "idx-gone", 0, "_0.cfs");
+        assertThat(match, containsString("index absent from cluster; data may survive"));
+        assertThat(match, containsString("partial-idx-gone <- found-snapshots/clean-snap"));
+        assertThat(match, not(containsString("restored-idx-gone")));
+        assertThat(match, not(containsString("only snapshots hold this data")));
+
+        final Report report = new Report(
+            "cluster-1",
+            null,
+            null,
+            info,
+            Map.of(),
+            List.of(referenced("idx-gone", 0, "_0.cfs")),
+            List.of(summary("idx-gone", Set.of(0), null))
+        );
+        final var advice = ForceMergeAdvice.adviseFor(report, report.indexSummaries().get(0));
+        assertThat(advice.verdict(), equalTo(ForceMergeAdvice.Verdict.NOT_APPLICABLE));
+        assertThat(String.join("\n", advice.lines()), containsString("partial-idx-gone <- found-snapshots/clean-snap"));
+
+        final StringBuilder sb = new StringBuilder();
+        ClusterInfoFormatter.formatCluster(sb, info);
+        final String text = sb.toString();
+        assertThat(text, containsString("== searchable-snapshot indices reading a clean snapshot of an affected index"));
+        assertThat(
+            text,
+            containsString(
+                "partial-idx-gone <- found-snapshots/clean-snap snapshot index=fm-clone-a-b-idx-gone for affected index=idx-gone"
+            )
+        );
+        assertThat(text, containsString("restored-idx-gone <- other-repo/elsewhere"));
+        assertThat(text, containsString("NOT in the scanned repository"));
+        assertThat(text, not(containsString("not-a-clone")));
+    }
+
     public void testFormattedClusterSections() {
         serveLiveIndex("idx-live", null, true);
         serveLiveIndex("restored-idx-a", null, false);
@@ -504,7 +653,7 @@ public class ClusterInfoCollectorTests extends ESTestCase {
         final Path dir = createTempDir();
 
         ClusterInfoCollector.overHttp(AUTH, 100, new DirectoryResponseArchive(dir))
-            .collect("cluster-1", location(), List.of("idx-live"), Set.of(MOUNT_SNAPSHOT_UUID));
+            .collect("cluster-1", location(), List.of("idx-live"), Set.of(MOUNT_SNAPSHOT_UUID), REPOSITORY_SNAPSHOT_UUIDS);
 
         final Path clusterDir = dir.resolve("cluster-1");
         final List<String> manifest = Files.readAllLines(clusterDir.resolve("_manifest.tsv"));

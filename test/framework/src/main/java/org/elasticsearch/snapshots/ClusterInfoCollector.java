@@ -93,7 +93,9 @@ public class ClusterInfoCollector {
         Map<String, Integer> shardStateCounts,
         List<String> unassignedDetails,
         /** shard number to its copies; null if segments were not requested or the call failed */
-        Map<Integer, List<ShardCopySegments>> segmentsByShard
+        Map<Integer, List<ShardCopySegments>> segmentsByShard,
+        /** the live index's {@code index.uuid}; null if the index is absent or the call failed */
+        String uuid
     ) {}
 
     /**
@@ -123,7 +125,63 @@ public class ClusterInfoCollector {
     ) {}
 
     /**
+     * A searchable-snapshot index that reads a snapshot which does NOT hold the corrupt blob, but whose index is an affected index or an
+     * ILM force-merge clone of one ({@code fm-clone-<random>-<affected index>}). When ILM's searchable_snapshot action force merges
+     * first, it snapshots a clone under a new name, so the clone has its own container in the repository and does not share the
+     * corrupt blob. Such a mount may still hold the affected index's data after the original index is gone. Someone must still check
+     * that it is the same index and has all the documents: this record only says where to look.
+     *
+     * @param forIndex             the affected index this mount relates to
+     * @param snapshotIndex        the index name recorded in the mounted snapshot
+     * @param inScannedRepository  whether the mounted snapshot is in the scanned repository. If false, the snapshot is in a repository
+     *                             that was not scanned, so nothing is known about its blobs.
+     */
+    public record UnaffectedMount(
+        String liveIndex,
+        String forIndex,
+        String repository,
+        String snapshotName,
+        String snapshotUuid,
+        String snapshotIndex,
+        boolean partial,
+        boolean inScannedRepository,
+        LiveIndex live
+    ) {}
+
+    /** ILM's prefix for the clone it force merges before taking a searchable snapshot, followed by 1-4 random characters and a dash. */
+    static final String FORCE_MERGE_CLONE_PREFIX = "fm-clone-";
+
+    /**
+     * @return the affected index that a mounted snapshot's index name refers to: the name itself, or the original name inside an ILM
+     *         force-merge clone name; null if neither. The random part of a clone name may itself contain a dash, so it is matched by
+     *         length rather than by splitting on dashes.
+     */
+    static String affectedIndexFor(String snapshotIndex, Set<String> affectedIndexNames) {
+        if (snapshotIndex == null) {
+            return null;
+        }
+        if (affectedIndexNames.contains(snapshotIndex)) {
+            return snapshotIndex;
+        }
+        String match = null;
+        if (snapshotIndex.startsWith(FORCE_MERGE_CLONE_PREFIX)) {
+            for (String name : affectedIndexNames) {
+                final int randomLength = snapshotIndex.length() - FORCE_MERGE_CLONE_PREFIX.length() - name.length() - 1;
+                if (randomLength >= 1 && randomLength <= 4 && snapshotIndex.endsWith("-" + name)) {
+                    // Prefer the longest name: for affected indices "b" and "a-b", the clone "fm-clone-xy-a-b" is a clone of "a-b".
+                    if (match == null || name.length() > match.length()) {
+                        match = name;
+                    }
+                }
+            }
+        }
+        return match;
+    }
+
+    /**
      * @param liveIndices live state of each affected index, keyed by the index name recorded in the snapshots
+     * @param unaffectedMounts searchable-snapshot indices that read a snapshot without the corrupt blob of an affected index, or of its
+     *                         force-merge clone: places where the data may survive
      */
     public record ClusterInfo(
         String esVersion,
@@ -136,6 +194,7 @@ public class ClusterInfoCollector {
         Map<String, LiveIndex> liveIndices,
         Map<String, DataStreamInfo> dataStreams,
         List<MountInfo> mounts,
+        List<UnaffectedMount> unaffectedMounts,
         List<String> errors
     ) {}
 
@@ -181,12 +240,15 @@ public class ClusterInfoCollector {
      * @param clusterId              identifies the cluster in the response archive
      * @param indexNames             the affected indices, as named in the snapshots
      * @param affectedSnapshotUuids  snapshots affected by corruption; mounts of these are reported as at risk
+     * @param repositorySnapshotUuids every snapshot in the scanned repository; a mount of any other snapshot comes from a repository that
+     *                                was not scanned
      */
     public ClusterInfo collect(
         String clusterId,
         ClusterLocation location,
         Collection<String> indexNames,
-        Set<String> affectedSnapshotUuids
+        Set<String> affectedSnapshotUuids,
+        Set<String> repositorySnapshotUuids
     ) {
         final Run run = new Run(location.proxyBaseUri(), archive.forCluster(clusterId));
 
@@ -265,14 +327,37 @@ public class ClusterInfoCollector {
         }
 
         // Mounts are found cluster-wide by their settings, not by name: ILM renames them (restored-/partial- prefixes).
+        final Set<String> affectedIndexNames = new TreeSet<>(indexNames);
         final List<MountInfo> mounts = new ArrayList<>();
+        final List<UnaffectedMount> unaffectedMounts = new ArrayList<>();
         final Map<String, Object> allSettings = run.get(
             "mount settings",
             "/_settings?expand_wildcards=all&filter_path=*.settings.index.store.type,*.settings.index.store.snapshot"
         );
         for (Map.Entry<String, Object> e : new TreeMap<>(allSettings).entrySet()) {
             final Map<String, Object> snapshot = asMap(path(asMap(e.getValue()), "settings", "index", "store", "snapshot"));
-            if (affectedSnapshotUuids.contains(str(snapshot.get("snapshot_uuid")))) {
+            final String snapshotUuid = str(snapshot.get("snapshot_uuid"));
+            if (snapshotUuid == null) {
+                continue;
+            }
+            if (affectedSnapshotUuids.contains(snapshotUuid) == false) {
+                final String forIndex = affectedIndexFor(str(snapshot.get("index_name")), affectedIndexNames);
+                if (forIndex != null) {
+                    unaffectedMounts.add(
+                        new UnaffectedMount(
+                            e.getKey(),
+                            forIndex,
+                            str(snapshot.get("repository_name")),
+                            str(snapshot.get("snapshot_name")),
+                            snapshotUuid,
+                            str(snapshot.get("index_name")),
+                            "true".equals(str(snapshot.get("partial"))),
+                            repositorySnapshotUuids.contains(snapshotUuid),
+                            run.inspect(e.getKey(), false)
+                        )
+                    );
+                }
+            } else {
                 mounts.add(
                     new MountInfo(
                         e.getKey(),
@@ -330,6 +415,7 @@ public class ClusterInfoCollector {
             liveIndices,
             dataStreams,
             mounts,
+            unaffectedMounts,
             run.errors
         );
     }
@@ -419,6 +505,7 @@ public class ClusterInfoCollector {
                     null,
                     Map.of(),
                     List.of(),
+                    null,
                     null
                 );
             }
@@ -439,7 +526,7 @@ public class ClusterInfoCollector {
                             "/"
                                 + e
                                 + "/_settings?filter_path=*.settings.index.creation_date,*.settings.index.number_of_shards,"
-                                + "*.settings.index.number_of_replicas,*.settings.index.lifecycle.name"
+                                + "*.settings.index.number_of_replicas,*.settings.index.lifecycle.name,*.settings.index.uuid"
                         )
                     ),
                     "settings",
@@ -511,7 +598,8 @@ public class ClusterInfoCollector {
                 ilm.get("step_info") == null ? null : abbreviate(ilm.get("step_info").toString(), 300),
                 shardStates,
                 unassigned,
-                segmentsByShard
+                segmentsByShard,
+                str(settings.get("uuid"))
             );
         }
     }
